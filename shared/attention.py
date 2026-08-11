@@ -93,6 +93,74 @@ except ImportError:
         except ImportError:
             pass
 
+# Comfy-Org comfy-kitchen INT8 attention (optional). Layout: [B, H, S, D].
+try:
+    import comfy_kitchen as _comfy_kitchen
+    kitchen_int8_attention = getattr(_comfy_kitchen, "int8_attention", None)
+    kitchen_int8_attention_is_available = getattr(_comfy_kitchen, "int8_attention_is_available", None)
+    kitchen_attention_available = bool(
+        callable(kitchen_int8_attention)
+        and callable(kitchen_int8_attention_is_available)
+        and kitchen_int8_attention_is_available()
+    )
+except Exception:
+    kitchen_int8_attention = None
+    kitchen_int8_attention_is_available = None
+    kitchen_attention_available = False
+
+_KITCHEN_FALLBACK_WARNED = False
+
+@torch.compiler.disable()
+def kitchen_int8_wrapper(
+        qkv_list,
+        attention_mask=None,
+        causal=False,
+        softmax_scale=None,
+    ):
+    """ComfyKitchen INT8 attention. Input/output layout: [B, S, H, D] (WanGP NHD)."""
+    global _KITCHEN_FALLBACK_WARNED
+    q, k, v = qkv_list
+    qkv_list.clear()
+    if kitchen_int8_attention is None or not kitchen_attention_available:
+        raise RuntimeError("ComfyKitchen INT8 attention is not available")
+    if causal:
+        # Build a lower-triangular bool mask in BHSD-friendly broadcast shape later.
+        lq, lk = q.shape[1], k.shape[1]
+        row = torch.arange(lq, device=q.device)[:, None]
+        col = torch.arange(lk, device=q.device)[None, :]
+        causal_mask = (col <= row)  # [S_q, S_k]
+        if attention_mask is None:
+            attention_mask = causal_mask
+        else:
+            raise ValueError("kitchen attention does not combine causal=True with an external attention_mask")
+        causal = False
+
+    # Kitchen API: [B, H, S, D]
+    q_bhsd = q.transpose(1, 2).contiguous()
+    k_bhsd = k.transpose(1, 2).contiguous()
+    v_bhsd = v.transpose(1, 2).contiguous()
+    del q, k, v
+    mask = None
+    if attention_mask is not None:
+        mask = attention_mask
+        if mask.dtype == torch.bool:
+            # Kitchen accepts bool masks; ensure broadcastable to [B,H,Sq,Sk]
+            pass
+        elif mask.dtype in (torch.float16, torch.bfloat16, torch.float32):
+            pass
+        else:
+            mask = mask.to(q_bhsd.dtype)
+    try:
+        out = kitchen_int8_attention(q_bhsd, k_bhsd, v_bhsd, scale=softmax_scale, attn_mask=mask)
+    except Exception as error:
+        if not _KITCHEN_FALLBACK_WARNED:
+            print(f"[WAN2GP] ComfyKitchen attention failed ({error}); falling back to SDPA for this call.", flush=True)
+            _KITCHEN_FALLBACK_WARNED = True
+        qkv = [q_bhsd.transpose(1, 2).contiguous(), k_bhsd.transpose(1, 2).contiguous(), v_bhsd.transpose(1, 2).contiguous()]
+        return sdpa_wrapper(qkv, qkv[0].shape[1], attention_mask=attention_mask, causal=False)
+    return out.transpose(1, 2).contiguous()
+
+
 @torch.compiler.disable()
 def sageattn2_wrapper(
         qkv_list,
@@ -240,6 +308,8 @@ def get_attention_modes():
 
     if sageattn3 != None: # and version("sageattention").startswith("3") :
         ret.append("sage3")
+    if kitchen_int8_attention is not None:
+        ret.append("kitchen")
         
     return ret
 
@@ -262,6 +332,9 @@ def get_supported_attention_modes():
     if major < 7 or not triton_installed:
         if "sage" in ret:
             ret.remove("sage")
+
+    if "kitchen" in ret and not kitchen_attention_available:
+        ret.remove("kitchen")
 
     return ret
 
@@ -384,12 +457,21 @@ def pay_attention(
         support_reason = None
         if _is_mps:
             support_reason = "MPS uses SDPA for masked attention"
+        elif requested_attn == "kitchen" and kitchen_attention_available and q_lens == None and k_lens == None:
+            # Kitchen accepts bool/float masks on dense Q/K; keep kitchen.
+            support_reason = None
+            force_attention = "kitchen"
         elif requested_attn == "sage2" and sageattn2 != None and q_lens == None and k_lens == None:
             support_reason = sageattn_attention_mask_support_reason(qkv_list, attention_mask, tensor_layout="NHD")
-        if requested_attn == "sage2" and support_reason is None and sageattn2 != None and q_lens == None and k_lens == None:
-            force_attention = "sage2"
+            if support_reason is None:
+                force_attention = "sage2"
+            else:
+                force_attention = "sdpa"
         else:
-            force_attention = "sdpa"
+            force_attention = force_attention or "sdpa"
+        if force_attention not in ("kitchen", "sage2") and requested_attn not in ("sdpa",):
+            if force_attention != "kitchen":
+                force_attention = "sdpa"
             if requested_attn != "sdpa" and not _MASKED_ATTENTION_SDPA_WARNED:
                 detail = f" ({support_reason})" if support_reason else ""
                 print(f"[WAN2GP] Attention mask is unsupported by selected attention '{requested_attn}'{detail}. Masked attention will use SDPA.")
@@ -420,10 +502,17 @@ def pay_attention(
         from src.chipmunk.util import LayerCounter, GLOBAL_CONFIG
     if attn == "radial": attn ="sage2"
 
-    if b > 1 and k_lens != None and attn in ("sage2", "sage3", "sdpa"):
+    # Kitchen has no varlen API; reuse sage2/sdpa chunk/trim paths for those cases.
+    kitchen_varlen = attn == "kitchen" and (q_lens is not None or k_lens is not None)
+    if kitchen_varlen:
+        attn = "sdpa"
+
+    if b > 1 and k_lens != None and attn in ("sage2", "sage3", "sdpa", "kitchen"):
         assert attention_mask == None
         # Poor's man var k len attention
         assert q_lens == None
+        if attn == "kitchen":
+            attn = "sdpa"
         chunk_sizes = []
         k_sizes = []
         current_size = k_lens[0]
@@ -453,8 +542,10 @@ def pay_attention(
             q_chunks, k_chunks, v_chunks = None, None, None
             o = torch.cat(o, dim = 0)
             return o
-    elif (q_lens != None or k_lens != None) and attn in ("sage2", "sage3", "sdpa"):
+    elif (q_lens != None or k_lens != None) and attn in ("sage2", "sage3", "sdpa", "kitchen"):
         assert b == 1
+        if attn == "kitchen":
+            attn = "sdpa"
         szq = q_lens[0].item() if q_lens != None else lq
         szk = k_lens[0].item() if k_lens != None else lk
         final_padding = lq - szq
@@ -511,6 +602,15 @@ def pay_attention(
         qkv_list = [q,k,v]
         del q,k,v
         x = sageattn2_wrapper(qkv_list, lq, recycle_q=recycle_q, attention_mask=attention_mask, causal=causal)
+    elif attn=="kitchen":
+        if window_size != (-1, -1):
+            qkv_list = [q, k, v]
+            del q, k, v
+            x = sdpa_wrapper(qkv_list, lq, attention_mask=attention_mask, causal=causal)
+        else:
+            qkv_list = [q, k, v]
+            del q, k, v
+            x = kitchen_int8_wrapper(qkv_list, attention_mask=attention_mask, causal=causal, softmax_scale=softmax_scale)
     elif attn=="sdpa":
         qkv_list = [q, k, v]
         del q ,k ,v

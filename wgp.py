@@ -10923,6 +10923,7 @@ attention_modes_choices= [
     (f'sage2/sage2++{check_attn("sage2")}: ~40% faster, requires manual install', "sage2"),
 ] + ([(f'radial{check_attn("radial")}: Experimental, may be faster, requires manual install', "radial")] if args.betatest else []) + [
     (f'sage3{check_attn("sage3")}: >50% faster, may have quality trade-offs, requires manual install', "sage3"),
+    (f'kitchen{check_attn("kitchen")}: ComfyKitchen INT8 attention (pip install comfy-kitchen), experimental', "kitchen"),
 ]
 
 def refresh_attention_header(state, override_attention):
